@@ -284,6 +284,9 @@ namespace makcu {
         // Error handling
         std::string getLastError();
 
+        // Error handling
+        std::string getLastError();
+
     private:
         // Implementation details with caching and optimization
         class Impl;
