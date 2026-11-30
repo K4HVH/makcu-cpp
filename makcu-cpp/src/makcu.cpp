@@ -1,5 +1,6 @@
 #include "../include/makcu.h"
 #include "../include/serialport.h"
+#include "makcu_protocol.h"
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -51,6 +52,14 @@ namespace makcu {
             return static_cast<uint8_t>(parsedValue);
         }
 
+        std::optional<bool> parseLockReply(std::string_view response) {
+            if (response == "0") return false;
+            if (response == "1") return true;
+            if (response.ends_with("(0)")) return false;
+            if (response.ends_with("(1)")) return true;
+            return std::nullopt;
+        }
+
         std::string escapeSingleQuotedCommandString(std::string_view value) {
             constexpr char HEX_DIGITS[] = "0123456789ABCDEF";
 
@@ -98,6 +107,8 @@ namespace makcu {
     constexpr uint32_t INITIAL_BAUD_RATE = 115200;
     constexpr uint32_t HIGH_SPEED_BAUD_RATE = 4000000;
 
+    enum class FirmwareProtocol : uint8_t { UNKNOWN, LEGACY_ASCII, MAK_API };
+
     // Static member definitions for PerformanceProfiler
     std::atomic<bool> PerformanceProfiler::s_enabled{ false };
     std::mutex PerformanceProfiler::s_mutex;
@@ -122,14 +133,14 @@ namespace makcu {
             press_commands[std::to_underlying(MouseButton::LEFT)] = "km.left(1)";
             press_commands[std::to_underlying(MouseButton::RIGHT)] = "km.right(1)";
             press_commands[std::to_underlying(MouseButton::MIDDLE)] = "km.middle(1)";
-            press_commands[std::to_underlying(MouseButton::SIDE1)] = "km.ms1(1)";
-            press_commands[std::to_underlying(MouseButton::SIDE2)] = "km.ms2(1)";
+            press_commands[std::to_underlying(MouseButton::SIDE1)] = "km.side1(1)";
+            press_commands[std::to_underlying(MouseButton::SIDE2)] = "km.side2(1)";
 
             release_commands[std::to_underlying(MouseButton::LEFT)] = "km.left(0)";
             release_commands[std::to_underlying(MouseButton::RIGHT)] = "km.right(0)";
             release_commands[std::to_underlying(MouseButton::MIDDLE)] = "km.middle(0)";
-            release_commands[std::to_underlying(MouseButton::SIDE1)] = "km.ms1(0)";
-            release_commands[std::to_underlying(MouseButton::SIDE2)] = "km.ms2(0)";
+            release_commands[std::to_underlying(MouseButton::SIDE1)] = "km.side1(0)";
+            release_commands[std::to_underlying(MouseButton::SIDE2)] = "km.side2(0)";
 
             // Pre-compute lock commands indexed by LockTarget
             lock_commands[0] = "km.lock_mx(1)"; // X
@@ -177,8 +188,14 @@ namespace makcu {
         std::atomic<ConnectionStatus> atomicStatus{ConnectionStatus::DISCONNECTED};
         std::atomic<bool> connected;
         std::atomic<bool> highPerformanceMode;
+        std::atomic<FirmwareProtocol> protocol{FirmwareProtocol::UNKNOWN};
+        std::atomic<uint32_t> firmwareVersion{0};
+        std::atomic<uint32_t> apiVersion{0};
+        std::atomic<bool> apiVersionChecked{false};
+        std::atomic<uint8_t> deviceKinds{0};
         mutable std::mutex mutex;
-        static std::string lastError;
+        std::string lastError;
+        mutable std::mutex lastErrorMutex;
 
         // Command cache for ultra-fast lookups
         CommandCache commandCache;
@@ -254,30 +271,42 @@ namespace makcu {
             serialPort->setButtonCallback([this](uint8_t button, bool pressed) {
                 handleButtonEvent(button, pressed);
                 });
+            serialPort->setMakApiFrameCallback([this](uint8_t opcode, const std::vector<uint8_t>& payload) {
+                if (opcode == 0x53 && payload.size() == 3 && payload[0] == 1) {
+                    if (payload[1] < 5) {
+                        handleButtonEvent(payload[1], payload[2] != 0);
+                    } else if (payload[1] == 0xFF && payload[2] == 0xFF) {
+                        currentButtonMask.store(0, std::memory_order_release);
+                        buttonMonitoringEnabled.store(false, std::memory_order_release);
+                    }
+                }
+            });
         }
 
         ~Impl() = default;
 
-        // Private static method for the core baud rate change protocol
-        static bool performBaudRateChange(SerialPort* serialPort, uint32_t baudRate) {
+        bool performBaudRateChange(uint32_t baudRate) {
             if (!serialPort->isOpen()) {
                 return false;
             }
+            constexpr std::array<uint32_t, 2> supportedRates{115200, 4000000};
+            if (std::find(supportedRates.begin(), supportedRates.end(), baudRate) == supportedRates.end()) {
+                setLastError("MAKCU baud change supports only 115200 and 4000000 bps.");
+                return false;
+            }
 
-            // Create MAKCU baud rate change command
-            // Protocol: 0xDE 0xAD [size_u16] 0xA5 [baud_u32]
-            std::vector<uint8_t> baudChangeCommand = {
-                0xDE, 0xAD,                                    // Standard header
-                0x05, 0x00,                                    // Size (5 bytes: command + 4-byte baud rate)
-                0xA5,                                          // Baud rate change command
-                static_cast<uint8_t>(baudRate & 0xFF),         // Baud rate bytes (little-endian)
+            // V4 MAK_API baud frame: the declared length covers the four-byte payload.
+            const std::array<uint8_t, 9> baudChangeCommand = {
+                0xDE, 0xAD,
+                0x04, 0x00,
+                0xA5,
+                static_cast<uint8_t>(baudRate & 0xFF),
                 static_cast<uint8_t>((baudRate >> 8) & 0xFF),
                 static_cast<uint8_t>((baudRate >> 16) & 0xFF),
                 static_cast<uint8_t>((baudRate >> 24) & 0xFF)
             };
 
-            // Send the baud rate change command
-            if (!serialPort->write(baudChangeCommand)) {   
+            if (!serialPort->write(baudChangeCommand)) {
                 setLastError("Baud rate change serial port write failed: " + serialPort->getLastError());
                 return false;
             }
@@ -287,7 +316,6 @@ namespace makcu {
                 return false;
             }
 
-            // Close and reopen at new baud rate
             std::string portName = serialPort->getPortName();
             serialPort->close();
 
@@ -301,8 +329,96 @@ namespace makcu {
             return true;
         }
 
-        static void setLastError(const std::string& error) {
+        void setLastError(const std::string& error) {
+            std::lock_guard<std::mutex> lock(lastErrorMutex);
             lastError = error;
+        }
+
+        std::string getLastErrorCopy() const {
+            std::lock_guard<std::mutex> lock(lastErrorMutex);
+            return lastError;
+        }
+
+        bool sendSetCommand(uint8_t opcode, std::span<const uint8_t> payload, const std::string& ascii) {
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                auto result = serialPort->sendMakApiCommand(opcode, payload, false);
+                try { return result.get() == "ok"; } catch (...) { return false; }
+            }
+            return serialPort->sendCommand(ascii);
+        }
+
+        bool sendButtonCommand(MouseButton button, bool press) {
+            if (!connected.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const auto idx = std::to_underlying(button);
+            if (idx >= CommandCache::BUTTON_COUNT) {
+                return false;
+            }
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                const std::array<uint8_t, 1> payload{static_cast<uint8_t>(press ? 1 : 0)};
+                auto start = std::chrono::high_resolution_clock::now();
+                const bool ok = sendSetCommand(static_cast<uint8_t>(0x11 + idx), payload, {});
+                auto end = std::chrono::high_resolution_clock::now();
+                const auto* cmd = press ? commandCache.getPressCommand(button) : commandCache.getReleaseCommand(button);
+                if (cmd) {
+                    PerformanceProfiler::logCommandTiming(*cmd,
+                        std::chrono::duration_cast<std::chrono::microseconds>(end - start));
+                }
+                return ok;
+            }
+            const auto* cmd = press ? commandCache.getPressCommand(button) : commandCache.getReleaseCommand(button);
+            return cmd ? executeCommand(*cmd) : false;
+        }
+
+        bool supportsLegacyPathArgs() const noexcept {
+            const uint32_t fw = firmwareVersion.load(std::memory_order_acquire);
+            return !(fw > 0 && fw < 4039 && fw != 4030 && fw != 4031 && fw != 4033);
+        }
+
+        bool sendLockCommand(LockTarget target, bool lock) {
+            if (!connected.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const auto idx = std::to_underlying(target);
+            const uint32_t fw = firmwareVersion.load(std::memory_order_acquire);
+            const bool useMaskFallback = (fw > 0 && fw < 4026);
+            const bool isMakApi = protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API;
+
+            bool result = false;
+            if (useMaskFallback) {
+                if (target == LockTarget::X || target == LockTarget::Y) {
+                    const bool xLocked = (target == LockTarget::X) ? lock : getLockStateFromCache(LockTarget::X);
+                    const bool yLocked = (target == LockTarget::Y) ? lock : getLockStateFromCache(LockTarget::Y);
+                    const uint8_t x = xLocked ? 1 : 0;
+                    const uint8_t y = yLocked ? 1 : 0;
+                    const std::array<uint8_t, 4> payload{x, x, y, y};
+                    const std::string cmd = "km.move_mask(" + std::to_string(x) + "," + std::to_string(x) + "," +
+                        std::to_string(y) + "," + std::to_string(y) + ")";
+                    result = isMakApi ? sendSetCommand(0x16, payload, cmd) : executeCommand(cmd);
+                } else {
+                    constexpr std::array<uint8_t, 5> maskOpcodes{0x1A, 0x1B, 0x1C, 0x1D, 0x1E};
+                    constexpr std::array<const char*, 5> maskNames{
+                        "km.left_mask(", "km.right_mask(", "km.middle_mask(", "km.side1_mask(", "km.side2_mask("};
+                    const size_t btnIdx = idx - 2;
+                    const uint8_t state = lock ? 1 : 0;
+                    const std::array<uint8_t, 1> payload{state};
+                    const std::string cmd = std::string(maskNames[btnIdx]) + std::to_string(state) + ")";
+                    result = isMakApi ? sendSetCommand(maskOpcodes[btnIdx], payload, cmd) : executeCommand(cmd);
+                }
+            } else if (isMakApi) {
+                constexpr std::array<uint8_t, CommandCache::LOCK_TARGET_COUNT> lockTargetIds{5, 8, 0, 1, 2, 3, 4};
+                const std::array<uint8_t, 2> payload{lockTargetIds[idx], static_cast<uint8_t>(lock ? 1 : 0)};
+                result = sendSetCommand(0x60, payload, {});
+            } else {
+                const std::string& command = lock ? commandCache.lock_commands[idx] : commandCache.unlock_commands[idx];
+                result = executeCommand(command);
+            }
+
+            if (result) {
+                updateLockStateCache(target, lock);
+            }
+            return result;
         }
 
         bool initializeDevice() {
@@ -311,14 +427,99 @@ namespace makcu {
                 return false;
             }
 
-            // Small delay for device to be ready
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                constexpr std::array<uint8_t, 2> streamConfig{1, 1};
+                auto future = serialPort->sendMakApiCommand(0x52, streamConfig, false);
+                try { return future.get() == "ok"; } catch (...) { return false; }
+            }
 
-            // Enable button monitoring - fire and forget for performance
             return serialPort->sendCommand("km.buttons(1)");
         }
 
+        void refreshDeviceCaches() {
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                const uint32_t fw = firmwareVersion.load(std::memory_order_acquire);
+                if (fw >= 4036) {
+                    try {
+                        auto btnFuture = serialPort->sendMakApiCommand(0x55, {}, true, std::chrono::milliseconds(100));
+                        if (btnFuture.wait_for(std::chrono::milliseconds(120)) == std::future_status::ready) {
+                            const std::string btnPayload = btnFuture.get();
+                            if (btnPayload.size() == 1) {
+                                currentButtonMask.store(static_cast<uint8_t>(btnPayload[0]), std::memory_order_release);
+                            }
+                        }
+                    } catch (...) {}
+
+                    try {
+                        auto snapFuture = serialPort->sendMakApiCommand(0x56, {}, true, std::chrono::milliseconds(100));
+                        if (snapFuture.wait_for(std::chrono::milliseconds(120)) == std::future_status::ready) {
+                            const std::string snap = snapFuture.get();
+                            if (snap.size() >= 3) {
+                                currentButtonMask.store(static_cast<uint8_t>(snap[0]), std::memory_order_release);
+                                const uint16_t locks = static_cast<uint16_t>(static_cast<uint8_t>(snap[1])) |
+                                    (static_cast<uint16_t>(static_cast<uint8_t>(snap[2])) << 8);
+                                updateLockStateCache(LockTarget::LEFT, (locks & (1u << 0)) != 0);
+                                updateLockStateCache(LockTarget::RIGHT, (locks & (1u << 1)) != 0);
+                                updateLockStateCache(LockTarget::MIDDLE, (locks & (1u << 2)) != 0);
+                                updateLockStateCache(LockTarget::SIDE1, (locks & (1u << 3)) != 0);
+                                updateLockStateCache(LockTarget::SIDE2, (locks & (1u << 4)) != 0);
+                                updateLockStateCache(LockTarget::X, (locks & (1u << 5)) != 0);
+                                updateLockStateCache(LockTarget::Y, (locks & (1u << 8)) != 0);
+                                return;
+                            }
+                        }
+                    } catch (...) {}
+                }
+
+                if (fw == 0 || fw >= 4026) {
+                    constexpr std::array<std::pair<LockTarget, uint8_t>, CommandCache::LOCK_TARGET_COUNT> targets{{
+                        {LockTarget::X, 5}, {LockTarget::Y, 8},
+                        {LockTarget::LEFT, 0}, {LockTarget::RIGHT, 1}, {LockTarget::MIDDLE, 2},
+                        {LockTarget::SIDE1, 3}, {LockTarget::SIDE2, 4}
+                    }};
+                    for (const auto& [target, id] : targets) {
+                        try {
+                            const std::array<uint8_t, 1> payload{id};
+                            auto future = serialPort->sendMakApiCommand(0x60, payload, true, std::chrono::milliseconds(80));
+                            if (future.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) break;
+                            const std::string reply = future.get();
+                            if (reply.size() != 1) break;
+                            updateLockStateCache(target, reply[0] != 0);
+                        } catch (...) {
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+
+            constexpr std::array<LockTarget, CommandCache::LOCK_TARGET_COUNT> lockTargets{
+                LockTarget::X, LockTarget::Y, LockTarget::LEFT, LockTarget::RIGHT,
+                LockTarget::MIDDLE, LockTarget::SIDE1, LockTarget::SIDE2
+            };
+            for (size_t i = 0; i < CommandCache::LOCK_TARGET_COUNT; ++i) {
+                try {
+                    auto future = serialPort->sendTrackedCommand(commandCache.query_commands[i], true,
+                        std::chrono::milliseconds(80));
+                    if (future.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+                        break;
+                    }
+                    const auto parsed = parseLockReply(future.get());
+                    if (!parsed) {
+                        break;
+                    }
+                    updateLockStateCache(lockTargets[i], *parsed);
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+
         void handleButtonEvent(uint8_t button, bool pressed) {
+            if (button >= 5) {
+                return;
+            }
+
             // Update button mask atomically using fetch_or/fetch_and
             // to avoid lost updates from concurrent button events
             const uint8_t bit = static_cast<uint8_t>(1u << button);
@@ -327,11 +528,6 @@ namespace makcu {
             }
             else {
                 currentButtonMask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
-            }
-
-            // Call user callback if set
-            if (button >= 5) {
-                return;
             }
 
             Device::MouseButtonCallback callbackCopy;
@@ -428,8 +624,17 @@ namespace makcu {
             }
 
             auto start = std::chrono::high_resolution_clock::now();
-
-            bool result = serialPort->sendCommand(command);
+            bool result = false;
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                const auto translated = detail::translateMakApiCommand(command);
+                if (!translated || translated->empty()) return false;
+                const auto& bytes = *translated;
+                auto response = serialPort->sendMakApiCommand(bytes[0],
+                    std::span<const uint8_t>(bytes.data() + 1, bytes.size() - 1), false);
+                try { result = response.get() == "ok"; } catch (...) { result = false; }
+            } else {
+                result = serialPort->sendCommand(command);
+            }
 
             // Performance profiling
             auto end = std::chrono::high_resolution_clock::now();
@@ -445,14 +650,24 @@ namespace makcu {
             // Validate coordinate ranges to prevent buffer overflow
             constexpr int32_t MAX_COORD = 32767;
             constexpr int32_t MIN_COORD = -32768;
-            
+
             if (x < MIN_COORD || x > MAX_COORD || y < MIN_COORD || y > MAX_COORD) {
                 #ifdef DEBUG
                 std::cerr << "Move coordinates out of range: (" << x << "," << y << ")" << std::endl;
                 #endif
                 return false;
             }
-            
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                const auto encode = [](int32_t value) {
+                    const auto encoded = static_cast<uint16_t>(static_cast<int16_t>(value));
+                    return std::array<uint8_t, 2>{static_cast<uint8_t>(encoded & 0xFF), static_cast<uint8_t>(encoded >> 8)};
+                };
+                const auto xBytes = encode(x);
+                const auto yBytes = encode(y);
+                const std::array<uint8_t, 4> payload{xBytes[0], xBytes[1], yBytes[0], yBytes[1]};
+                return sendSetCommand(0x18, payload, "km.move(" + std::to_string(x) + "," + std::to_string(y) + ")");
+            }
+
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             moveCommandBuffer.clear();
 
@@ -472,17 +687,13 @@ namespace makcu {
 
         // Optimized smooth move command with buffer reuse
         bool executeSmoothMoveCommand(int32_t x, int32_t y, uint32_t segments) {
-            // Validate inputs
-            constexpr int32_t MAX_COORD = 32767;
             constexpr int32_t MIN_COORD = -32768;
-            
-            if (x < MIN_COORD || x > MAX_COORD || y < MIN_COORD || y > MAX_COORD) {
-                return false;
+            constexpr int32_t MAX_COORD = 32767;
+            if (x < MIN_COORD || x > MAX_COORD || y < MIN_COORD || y > MAX_COORD || segments > 1000) return false;
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API || !supportsLegacyPathArgs()) {
+                return executeMoveCommand(x, y);
             }
-            if (segments > 1000) { // Reasonable limit
-                return false;
-            }
-            
+
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             smoothCommandBuffer.clear();
 
@@ -499,18 +710,16 @@ namespace makcu {
 
         // Optimized bezier move command with buffer reuse
         bool executeBezierMoveCommand(int32_t x, int32_t y, uint32_t segments, int32_t ctrl_x, int32_t ctrl_y) {
-            // Validate inputs
             constexpr int32_t MAX_COORD = 32767;
             constexpr int32_t MIN_COORD = -32768;
-            
             if (x < MIN_COORD || x > MAX_COORD || y < MIN_COORD || y > MAX_COORD ||
-                ctrl_x < MIN_COORD || ctrl_x > MAX_COORD || ctrl_y < MIN_COORD || ctrl_y > MAX_COORD) {
+                ctrl_x < MIN_COORD || ctrl_x > MAX_COORD || ctrl_y < MIN_COORD || ctrl_y > MAX_COORD || segments > 1000) {
                 return false;
             }
-            if (segments > 1000) { // Reasonable limit
-                return false;
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API || !supportsLegacyPathArgs()) {
+                return executeMoveCommand(x, y);
             }
-            
+
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             bezierCommandBuffer.clear();
 
@@ -535,7 +744,12 @@ namespace makcu {
             if (delta < -32768 || delta > 32767) {
                 return false;
             }
-            
+            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                const uint16_t encoded = static_cast<uint16_t>(static_cast<int16_t>(delta));
+                const std::array<uint8_t, 2> payload{static_cast<uint8_t>(encoded & 0xFF), static_cast<uint8_t>(encoded >> 8)};
+                return sendSetCommand(0x19, payload, "km.wheel(" + std::to_string(delta) + ")");
+            }
+
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             wheelCommandBuffer.clear();
 
@@ -575,7 +789,6 @@ namespace makcu {
     Device::Device()
         : m_impl(std::make_unique<Impl>())
         , m_lifetimeToken(std::make_shared<std::atomic<bool>>(true)) {}
-    std::string Device::Impl::lastError = "";
 
     Device::~Device() {
         if (m_lifetimeToken) {
@@ -603,7 +816,7 @@ namespace makcu {
 
     std::string Device::getLastError()
     {
-        return m_impl->lastError;
+        return m_impl->getLastErrorCopy();
     }
 
     std::string Device::findFirstDevice() {
@@ -612,6 +825,10 @@ namespace makcu {
     }
 
     bool Device::connect(const std::string& port, bool highSpeed) {
+        return connect(port, highSpeed, ApiMode::AUTO);
+    }
+
+    bool Device::connect(const std::string& port, bool highSpeed, ApiMode apiMode) {
         std::unique_lock<std::mutex> lock(m_impl->mutex);
 
         if (m_impl->connected.load()) {
@@ -627,65 +844,137 @@ namespace makcu {
 
         m_impl->atomicStatus.store(ConnectionStatus::CONNECTING, std::memory_order_release);
 
-        // Open at initial baud rate
+        auto probeMakApi = [&]() {
+            auto future = m_impl->serialPort->sendMakApiCommand(0x02, {}, true, std::chrono::milliseconds(200));
+            if (future.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) return false;
+            try {
+                const std::string kinds = future.get();
+                if (kinds.size() != 1) return false;
+                m_impl->deviceKinds.store(static_cast<uint8_t>(kinds[0]), std::memory_order_release);
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+        auto queryMakApiVersion = [&]() {
+            auto future = m_impl->serialPort->sendMakApiCommand(0x04, {}, true, std::chrono::milliseconds(200));
+            if (future.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) return;
+            try {
+                if (const auto ver = detail::decodeMakApiU32(future.get())) {
+                    m_impl->firmwareVersion.store(*ver, std::memory_order_release);
+                }
+            } catch (...) {}
+        };
+        auto probeLegacy = [&](bool flushLineFirst) {
+            if (flushLineFirst) {
+                (void)m_impl->serialPort->sendCommand("");
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            auto future = m_impl->serialPort->sendTrackedCommand("km.version()", true, std::chrono::milliseconds(150));
+            if (future.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) return false;
+            try {
+                const auto response = future.get();
+                return !response.empty() && response.find("MAKCU") != std::string::npos;
+            } catch (...) {
+                return false;
+            }
+        };
+
+        auto detectAtCurrentBaud = [&]() {
+            if (apiMode == ApiMode::AUTO || apiMode == ApiMode::MAK_API) {
+                if (probeMakApi()) {
+                    m_impl->protocol.store(FirmwareProtocol::MAK_API, std::memory_order_release);
+                    queryMakApiVersion();
+                    return true;
+                }
+                if (apiMode == ApiMode::MAK_API) {
+                    return false;
+                }
+            }
+            if (apiMode == ApiMode::AUTO || apiMode == ApiMode::LEGACY_ASCII) {
+                if (probeLegacy(apiMode == ApiMode::AUTO)) {
+                    m_impl->protocol.store(FirmwareProtocol::LEGACY_ASCII, std::memory_order_release);
+                    return true;
+                }
+            }
+            return false;
+        };
+
         if (!m_impl->serialPort->open(targetPort, INITIAL_BAUD_RATE)) {
             m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
             m_impl->setLastError("Serial port open failed: " + m_impl->serialPort->getLastError());
             return false;
         }
 
-        // Switch to high-speed mode if requested
-        if (highSpeed && !Impl::performBaudRateChange(m_impl->serialPort.get(), HIGH_SPEED_BAUD_RATE))
-        {
+        uint32_t activeBaud = INITIAL_BAUD_RATE;
+        bool apiDetected = detectAtCurrentBaud();
+        if (!apiDetected) {
+            // Re-probe at 4Mbaud in case the device remained in high-speed mode from a prior session.
+            m_impl->serialPort->close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (m_impl->serialPort->open(targetPort, HIGH_SPEED_BAUD_RATE)) {
+                activeBaud = HIGH_SPEED_BAUD_RATE;
+                apiDetected = detectAtCurrentBaud();
+            }
+        }
+
+        if (!apiDetected) {
+            m_impl->setLastError(apiMode == ApiMode::AUTO
+                ? "No supported MAKCU API response at 115200 or 4000000 baud."
+                : "Requested MAKCU API did not respond at 115200 or 4000000 baud.");
             m_impl->serialPort->close();
             m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
-            m_impl->deviceInfo.isConnected = false;
             return false;
         }
 
-        // Validate connection after baud rate switch
+        auto reopenAndProbe = [&](uint32_t baudRate) {
+            m_impl->serialPort->close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!m_impl->serialPort->open(targetPort, baudRate)) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            return m_impl->protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API
+                ? probeMakApi() : probeLegacy(false);
+        };
+
+        const uint32_t desiredBaud = highSpeed ? HIGH_SPEED_BAUD_RATE : INITIAL_BAUD_RATE;
+        if (activeBaud != desiredBaud) {
+            bool switched = false;
+            if (m_impl->protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+                switched = m_impl->performBaudRateChange(desiredBaud) && probeMakApi();
+            } else {
+                if (m_impl->serialPort->sendCommand("km.baud(" + std::to_string(desiredBaud) + ")")) {
+                    switched = reopenAndProbe(desiredBaud);
+                }
+                if (!switched && reopenAndProbe(activeBaud)) {
+                    if (m_impl->performBaudRateChange(desiredBaud)) {
+                        switched = probeLegacy(false);
+                    }
+                }
+            }
+
+            if (!switched && !reopenAndProbe(activeBaud)) {
+                m_impl->setLastError("Device did not respond after baud negotiation.");
+                m_impl->serialPort->close();
+                m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
+                return false;
+            }
+        }
+
         if (!m_impl->serialPort->isOpen() || !m_impl->serialPort->isActuallyConnected()) {
             m_impl->setLastError("Serial port not opened or connected!");
             m_impl->serialPort->close();
             m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
-            m_impl->deviceInfo.isConnected = false;
             return false;
         }
 
-        // Initialize device
         if (!m_impl->initializeDevice()) {
+            m_impl->setLastError("Failed to enable MAKCU mouse input stream.");
             m_impl->serialPort->close();
             m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
-            m_impl->deviceInfo.isConnected = false;
             return false;
         }
 
-        // Final validation that device is responsive
-        try {
-            // Test device responsiveness with a simple command
-            auto future = m_impl->serialPort->sendTrackedCommand("km.version()", true, 
-                std::chrono::milliseconds(100));
-            
-            // Wait for response with timeout
-            if (future.wait_for(std::chrono::milliseconds(150)) == std::future_status::timeout) {
-                m_impl->setLastError("Device connection response timeout!");
-                m_impl->serialPort->close();
-                m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
-                m_impl->deviceInfo.isConnected = false;
-                return false;
-            }
-            
-            // Get the result to ensure no exception
-            future.get();
-        }
-        catch (...) {
-            // Device not responding properly
-            m_impl->setLastError("Device not responding properly!");
-            m_impl->serialPort->close();
-            m_impl->atomicStatus.store(ConnectionStatus::CONNECTION_ERROR, std::memory_order_release);
-            m_impl->deviceInfo.isConnected = false;
-            return false;
-        }
+        m_impl->refreshDeviceCaches();
 
         // Update device info first
         m_impl->deviceInfo.port = targetPort;
@@ -725,6 +1014,10 @@ namespace makcu {
     }
 
     std::future<bool> Device::connectAsync(const std::string& port) {
+        return connectAsync(port, ApiMode::AUTO);
+    }
+
+    std::future<bool> Device::connectAsync(const std::string& port, ApiMode apiMode) {
         // OPTIMIZED: Use immediate return for already connected state
         if (m_impl->connected.load(std::memory_order_acquire)) {
             // Create ready future more efficiently
@@ -735,13 +1028,17 @@ namespace makcu {
         }
         
         // For actual connection, this is inherently I/O bound so thread is acceptable
-        return std::async(std::launch::async, [this, port]() {
-            return connect(port);
+        return std::async(std::launch::async, [this, port, apiMode]() {
+            return connect(port, true, apiMode);
         });
     }
 
     std::expected<void, ConnectionStatus> Device::connectExpected(const std::string& port) {
-        if (connect(port)) {
+        return connectExpected(port, ApiMode::AUTO);
+    }
+
+    std::expected<void, ConnectionStatus> Device::connectExpected(const std::string& port, ApiMode apiMode) {
+        if (connect(port, true, apiMode)) {
             return {};
         }
 
@@ -772,6 +1069,11 @@ namespace makcu {
 
             // Update remaining state after serial port is closed.
             m_impl->deviceInfo.isConnected = false;
+            m_impl->protocol.store(FirmwareProtocol::UNKNOWN, std::memory_order_release);
+            m_impl->firmwareVersion.store(0, std::memory_order_release);
+            m_impl->apiVersion.store(0, std::memory_order_release);
+            m_impl->apiVersionChecked.store(false, std::memory_order_release);
+            m_impl->deviceKinds.store(0, std::memory_order_release);
             m_impl->currentButtonMask.store(0, std::memory_order_release);
             m_impl->lockStateCacheValid.store(false, std::memory_order_release);
             m_impl->buttonMonitoringEnabled.store(false, std::memory_order_release);
@@ -789,6 +1091,18 @@ namespace makcu {
 
     ConnectionStatus Device::getStatus() const noexcept {
         return m_impl->atomicStatus.load(std::memory_order_acquire);
+    }
+
+    ApiMode Device::getApiMode() const noexcept {
+        switch (m_impl->protocol.load(std::memory_order_acquire)) {
+            case FirmwareProtocol::LEGACY_ASCII:
+                return ApiMode::LEGACY_ASCII;
+            case FirmwareProtocol::MAK_API:
+                return ApiMode::MAK_API;
+            case FirmwareProtocol::UNKNOWN:
+            default:
+                return ApiMode::AUTO;
+        }
     }
 
     DeviceInfo Device::getDeviceInfo() const {
@@ -811,13 +1125,35 @@ namespace makcu {
             std::chrono::milliseconds(300)
         };
 
+        if (m_impl->protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+            for (size_t attempt = 0; attempt < timeouts.size(); ++attempt) {
+                if (attempt > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                auto future = m_impl->serialPort->sendMakApiCommand(0x04, {}, true, timeouts[attempt]);
+                try {
+                    if (const auto ver = detail::decodeMakApiU32(future.get())) {
+                        m_impl->firmwareVersion.store(*ver, std::memory_order_release);
+                        return detail::formatMakApiVersion(*ver);
+                    }
+                } catch (...) {
+                    // Continue retry loop.
+                }
+                if (!m_impl->connected.load(std::memory_order_acquire)) {
+                    return "";
+                }
+            }
+            const uint32_t cached = m_impl->firmwareVersion.load(std::memory_order_acquire);
+            return cached > 0 ? detail::formatMakApiVersion(cached) : "";
+        }
+
         for (size_t attempt = 0; attempt < timeouts.size(); ++attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds(attempt == 0 ? 10 : 20));
 
             auto future = m_impl->serialPort->sendTrackedCommand("km.version()", true, timeouts[attempt]);
             try {
                 std::string version = future.get();
-                if (!version.empty()) {
+                if (!version.empty() && version != "ERR") {
                     return version;
                 }
             }
@@ -846,54 +1182,105 @@ namespace makcu {
         return version;
     }
 
+    std::string Device::getFirmwareVersion() const {
+        if (!m_impl->connected.load(std::memory_order_acquire)) {
+            return "";
+        }
+        const uint32_t cached = m_impl->firmwareVersion.load(std::memory_order_acquire);
+        if (cached > 0) {
+            return detail::formatFirmwareVersionString(cached);
+        }
+        if (m_impl->protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+            (void)getVersion();
+            const uint32_t refreshed = m_impl->firmwareVersion.load(std::memory_order_acquire);
+            if (refreshed > 0) {
+                return detail::formatFirmwareVersionString(refreshed);
+            }
+            return "";
+        }
+        return getVersion();
+    }
+
+    uint32_t Device::getFirmwareVersionNumber() const noexcept {
+        if (!m_impl->connected.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        return m_impl->firmwareVersion.load(std::memory_order_acquire);
+    }
+
+    uint32_t Device::getApiVersion() const {
+        if (!m_impl->connected.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        if (m_impl->apiVersionChecked.load(std::memory_order_acquire)) {
+            return m_impl->apiVersion.load(std::memory_order_acquire);
+        }
+
+        uint32_t resolved = 0;
+        if (m_impl->protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+            try {
+                auto future = m_impl->serialPort->sendMakApiCommand(0x70, {}, true, std::chrono::milliseconds(150));
+                if (future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready) {
+                    if (const auto ver = detail::decodeMakApiU32(future.get())) {
+                        resolved = *ver;
+                    }
+                }
+            } catch (...) {}
+        } else {
+            try {
+                auto future = m_impl->serialPort->sendTrackedCommand("km.api_version()", true, std::chrono::milliseconds(150));
+                if (future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready) {
+                    const std::string reply = future.get();
+                    uint32_t parsed = 0;
+                    const auto [end, err] = std::from_chars(reply.data(), reply.data() + reply.size(), parsed);
+                    if (err == std::errc{} && end == reply.data() + reply.size()) {
+                        resolved = parsed;
+                    }
+                }
+            } catch (...) {}
+        }
+
+        m_impl->apiVersion.store(resolved, std::memory_order_release);
+        m_impl->apiVersionChecked.store(true, std::memory_order_release);
+        return resolved;
+    }
+
+    uint8_t Device::getDeviceKinds() const noexcept {
+        if (!m_impl->connected.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        return m_impl->deviceKinds.load(std::memory_order_acquire);
+    }
+
 
     // High-performance mouse control methods
     bool Device::mouseDown(MouseButton button) {
-        if (!m_impl->connected.load()) {
-            return false;
-        }
-
-        const auto* cmd = m_impl->commandCache.getPressCommand(button);
-        return cmd ? m_impl->executeCommand(*cmd) : false;
+        return m_impl->sendButtonCommand(button, true);
     }
 
     bool Device::mouseUp(MouseButton button) {
-        if (!m_impl->connected.load()) {
-            return false;
-        }
-
-        const auto* cmd = m_impl->commandCache.getReleaseCommand(button);
-        return cmd ? m_impl->executeCommand(*cmd) : false;
+        return m_impl->sendButtonCommand(button, false);
     }
 
     bool Device::click(MouseButton button) {
         if (!m_impl->connected.load()) {
             return false;
         }
-
-        // For maximum performance, batch press+release
-        const auto* pressCmd = m_impl->commandCache.getPressCommand(button);
-        const auto* releaseCmd = m_impl->commandCache.getReleaseCommand(button);
-
-        if (pressCmd && releaseCmd) {
-            bool result1 = m_impl->executeCommand(*pressCmd);
-            bool result2 = m_impl->executeCommand(*releaseCmd);
-            return result1 && result2;
-        }
-        return false;
+        return m_impl->sendButtonCommand(button, true) && m_impl->sendButtonCommand(button, false);
     }
-
-
-
 
     bool Device::mouseButtonState(MouseButton button) {
         if (!m_impl->connected.load()) {
             return false;
         }
+        const auto idx = std::to_underlying(button);
+        if (idx >= CommandCache::BUTTON_COUNT) {
+            return false;
+        }
 
         // Use cached button state for performance
         uint8_t mask = m_impl->currentButtonMask.load();
-        return (mask & (1u << std::to_underlying(button))) != 0;
+        return (mask & (1u << idx)) != 0;
     }
 
 
@@ -928,16 +1315,9 @@ namespace makcu {
         if (!m_impl->connected.load()) {
             return false;
         }
-
-        const auto* pressCmd = m_impl->commandCache.getPressCommand(button);
-        const auto* releaseCmd = m_impl->commandCache.getReleaseCommand(button);
-        if (!pressCmd || !releaseCmd) return false;
-
-        // Execute drag sequence: press -> move -> release
-        bool result1 = m_impl->executeCommand(*pressCmd);
+        bool result1 = m_impl->sendButtonCommand(button, true);
         bool result2 = m_impl->executeMoveCommand(x, y);
-        bool result3 = m_impl->executeCommand(*releaseCmd);
-
+        bool result3 = m_impl->sendButtonCommand(button, false);
         return result1 && result2 && result3;
     }
 
@@ -945,16 +1325,9 @@ namespace makcu {
         if (!m_impl->connected.load()) {
             return false;
         }
-
-        const auto* pressCmd = m_impl->commandCache.getPressCommand(button);
-        const auto* releaseCmd = m_impl->commandCache.getReleaseCommand(button);
-        if (!pressCmd || !releaseCmd) return false;
-
-        // Execute smooth drag sequence: press -> smooth move -> release
-        bool result1 = m_impl->executeCommand(*pressCmd);
+        bool result1 = m_impl->sendButtonCommand(button, true);
         bool result2 = m_impl->executeSmoothMoveCommand(x, y, segments);
-        bool result3 = m_impl->executeCommand(*releaseCmd);
-
+        bool result3 = m_impl->sendButtonCommand(button, false);
         return result1 && result2 && result3;
     }
 
@@ -963,16 +1336,9 @@ namespace makcu {
         if (!m_impl->connected.load()) {
             return false;
         }
-
-        const auto* pressCmd = m_impl->commandCache.getPressCommand(button);
-        const auto* releaseCmd = m_impl->commandCache.getReleaseCommand(button);
-        if (!pressCmd || !releaseCmd) return false;
-
-        // Execute bezier drag sequence: press -> bezier move -> release
-        bool result1 = m_impl->executeCommand(*pressCmd);
+        bool result1 = m_impl->sendButtonCommand(button, true);
         bool result2 = m_impl->executeBezierMoveCommand(x, y, segments, ctrl_x, ctrl_y);
-        bool result3 = m_impl->executeCommand(*releaseCmd);
-
+        bool result3 = m_impl->sendButtonCommand(button, false);
         return result1 && result2 && result3;
     }
 
@@ -990,108 +1356,31 @@ namespace makcu {
 
     // Mouse locking methods with caching
     bool Device::lockMouseX(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::X);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::X, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::X, lock);
     }
 
     bool Device::lockMouseY(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::Y);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::Y, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::Y, lock);
     }
 
     bool Device::lockMouseLeft(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::LEFT);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::LEFT, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::LEFT, lock);
     }
 
     bool Device::lockMouseMiddle(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::MIDDLE);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::MIDDLE, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::MIDDLE, lock);
     }
 
     bool Device::lockMouseRight(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::RIGHT);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::RIGHT, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::RIGHT, lock);
     }
 
     bool Device::lockMouseSide1(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::SIDE1);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::SIDE1, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::SIDE1, lock);
     }
 
     bool Device::lockMouseSide2(bool lock) {
-        if (!m_impl->connected.load()) return false;
-
-        auto idx = std::to_underlying(Impl::LockTarget::SIDE2);
-        const std::string& command = lock ?
-            m_impl->commandCache.lock_commands[idx] :
-            m_impl->commandCache.unlock_commands[idx];
-
-        bool result = m_impl->executeCommand(command);
-        if (result) {
-            m_impl->updateLockStateCache(Impl::LockTarget::SIDE2, lock);
-        }
-        return result;
+        return m_impl->sendLockCommand(Impl::LockTarget::SIDE2, lock);
     }
 
     // Fast cached lock state queries
@@ -1137,7 +1426,7 @@ namespace makcu {
 
     // Mouse input catching methods
     uint8_t Device::catchMouseLeft() {
-        if (!m_impl->connected.load()) return 0;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return 0;
 
         auto future = m_impl->serialPort->sendTrackedCommand("km.catch_ml()", true,
             std::chrono::milliseconds(50));
@@ -1152,7 +1441,7 @@ namespace makcu {
     }
 
     uint8_t Device::catchMouseMiddle() {
-        if (!m_impl->connected.load()) return 0;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return 0;
 
         auto future = m_impl->serialPort->sendTrackedCommand("km.catch_mm()", true,
             std::chrono::milliseconds(50));
@@ -1167,7 +1456,7 @@ namespace makcu {
     }
 
     uint8_t Device::catchMouseRight() {
-        if (!m_impl->connected.load()) return 0;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return 0;
 
         auto future = m_impl->serialPort->sendTrackedCommand("km.catch_mr()", true,
             std::chrono::milliseconds(50));
@@ -1182,7 +1471,7 @@ namespace makcu {
     }
 
     uint8_t Device::catchMouseSide1() {
-        if (!m_impl->connected.load()) return 0;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return 0;
 
         auto future = m_impl->serialPort->sendTrackedCommand("km.catch_ms1()", true,
             std::chrono::milliseconds(50));
@@ -1197,7 +1486,7 @@ namespace makcu {
     }
 
     uint8_t Device::catchMouseSide2() {
-        if (!m_impl->connected.load()) return 0;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return 0;
 
         auto future = m_impl->serialPort->sendTrackedCommand("km.catch_ms2()", true,
             std::chrono::milliseconds(50));
@@ -1217,8 +1506,7 @@ namespace makcu {
             return false;
         }
 
-        std::string command = enable ? "km.buttons(1)" : "km.buttons(0)";
-        bool result = m_impl->executeCommand(command);
+        bool result = m_impl->executeCommand(enable ? "km.buttons(1)" : "km.buttons(0)");
         if (result) {
             m_impl->buttonMonitoringEnabled.store(enable, std::memory_order_release);
         }
@@ -1235,7 +1523,7 @@ namespace makcu {
 
     // Serial spoofing methods
     std::string Device::getMouseSerial() {
-        if (!m_impl->connected.load()) return "";
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return "";
 
         // Small delay to ensure any pending responses are cleared
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1251,7 +1539,7 @@ namespace makcu {
     }
 
     bool Device::setMouseSerial(const std::string& serial) {
-        if (!m_impl->connected.load()) return false;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return false;
 
         std::string command = "km.serial('";
         command += escapeSingleQuotedCommandString(serial);
@@ -1260,7 +1548,7 @@ namespace makcu {
     }
 
     bool Device::resetMouseSerial() {
-        if (!m_impl->connected.load()) return false;
+        if (!m_impl->connected.load() || m_impl->protocol.load() == FirmwareProtocol::MAK_API) return false;
         return m_impl->executeCommand("km.serial(0)");
     }
 
@@ -1278,42 +1566,87 @@ namespace makcu {
             baudRate = 4000000;
         }
 
-        // Use the static helper method for the core baud rate change
-        if (!Impl::performBaudRateChange(m_impl->serialPort.get(), baudRate)) {
-            disconnect();
-            return false;
+        const uint32_t previousBaud = m_impl->serialPort->getBaudRate();
+        const auto protocol = m_impl->protocol.load(std::memory_order_acquire);
+
+        auto probeCurrentBaud = [&]() -> bool {
+            try {
+                if (protocol == FirmwareProtocol::MAK_API) {
+                    return m_impl->serialPort->sendMakApiCommand(0x02, {}, true, std::chrono::milliseconds(1000)).get().size() == 1;
+                }
+                return m_impl->serialPort->sendTrackedCommand("km.version()", true, std::chrono::milliseconds(1000)).get().find("MAKCU") != std::string::npos;
+            } catch (...) {
+                return false;
+            }
+        };
+
+        auto restorePreviousBaud = [&]() {
+            const std::string port = m_impl->serialPort->getPortName();
+            m_impl->serialPort->close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!m_impl->serialPort->open(port, previousBaud) || !probeCurrentBaud()) {
+                disconnect();
+            }
+        };
+
+        if (baudRate == previousBaud) {
+            return !validateCommunication || probeCurrentBaud();
         }
 
-        // If validation is requested (for manual setBaudRate calls), test communication
-        if (validateCommunication) {
-            try {
-                auto future = m_impl->serialPort->sendTrackedCommand("km.version()", true, std::chrono::milliseconds(1000));
-                auto response = future.get();
-                
-                // Check if we got a valid response containing "km.MAKCU"
-                if (response.find("km.MAKCU") != std::string::npos) {
+        if (protocol == FirmwareProtocol::MAK_API) {
+            if (baudRate != 115200 && baudRate != 4000000) {
+                m_impl->setLastError("MAK_API baud change supports only 115200 and 4000000 bps.");
+                return false;
+            }
+            if (!m_impl->performBaudRateChange(baudRate)) {
+                restorePreviousBaud();
+                return false;
+            }
+            if (validateCommunication && !probeCurrentBaud()) {
+                restorePreviousBaud();
+                return false;
+            }
+            return true;
+        }
+
+        // LEGACY_ASCII: try km.baud() first (supports V4.073+ and V3 custom rates),
+        // falling back to 0xA5 for V4.030/V4.036-V4.072 when 115200/4000000 is requested.
+        bool textRejected = false;
+        try {
+            auto future = m_impl->serialPort->sendTrackedCommand("km.baud(" + std::to_string(baudRate) + ")",
+                true, std::chrono::milliseconds(40));
+            if (future.wait_for(std::chrono::milliseconds(45)) == std::future_status::ready) {
+                (void)future.get();
+            }
+        } catch (...) {
+            textRejected = true;
+        }
+
+        const std::string port = m_impl->serialPort->getPortName();
+        if (!textRejected) {
+            m_impl->serialPort->close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (m_impl->serialPort->open(port, baudRate)) {
+                if (!validateCommunication || probeCurrentBaud()) {
                     return true;
-                } else {
-                    // Communication test failed, attempt recovery to known-safe default speed.
-                    bool recovered = (baudRate != 115200) &&
-                        Impl::performBaudRateChange(m_impl->serialPort.get(), 115200);
-                    if (!recovered) {
-                        disconnect();
-                    }
-                    return false;
                 }
-            } catch (...) {
-                // Exception occurred, attempt recovery to known-safe default speed.
-                bool recovered = (baudRate != 115200) &&
-                    Impl::performBaudRateChange(m_impl->serialPort.get(), 115200);
-                if (!recovered) {
-                    disconnect();
-                }
+            }
+            // Reopen at previous baud before trying 0xA5 fallback or recovering.
+            m_impl->serialPort->close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!m_impl->serialPort->open(port, previousBaud)) {
+                disconnect();
                 return false;
             }
         }
 
-        return true;
+        if (baudRate == 115200 || baudRate == 4000000) {
+            if (m_impl->performBaudRateChange(baudRate) && (!validateCommunication || probeCurrentBaud())) {
+                return true;
+            }
+            restorePreviousBaud();
+        }
+        return false;
     }
 
     void Device::setMouseButtonCallback(MouseButtonCallback callback) {

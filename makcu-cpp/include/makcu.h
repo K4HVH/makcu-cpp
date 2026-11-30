@@ -52,6 +52,12 @@ namespace makcu {
         CONNECTION_ERROR,
     };
 
+    enum class ApiMode : uint8_t {
+        AUTO,
+        LEGACY_ASCII,
+        MAK_API,
+    };
+
     // Simple structs
     struct DeviceInfo {
         std::string port;
@@ -141,18 +147,26 @@ namespace makcu {
 
         // Connection with async support
         [[nodiscard]] bool connect(const std::string& port = "", bool highSpeed = true);
+        [[nodiscard]] bool connect(const std::string& port, bool highSpeed, ApiMode apiMode);
         void disconnect();
         [[nodiscard]] bool isConnected() const noexcept;
         [[nodiscard]] ConnectionStatus getStatus() const noexcept;
+        [[nodiscard]] ApiMode getApiMode() const noexcept;
 
         // Async connection methods
         [[nodiscard]] std::future<bool> connectAsync(const std::string& port = "");
+        [[nodiscard]] std::future<bool> connectAsync(const std::string& port, ApiMode apiMode);
         [[nodiscard]] std::expected<void, ConnectionStatus> connectExpected(const std::string& port = "");
+        [[nodiscard]] std::expected<void, ConnectionStatus> connectExpected(const std::string& port, ApiMode apiMode);
 
         // Device info
         [[nodiscard]] DeviceInfo getDeviceInfo() const;
         [[nodiscard]] std::string getVersion() const;
         [[nodiscard]] std::expected<std::string, ConnectionStatus> getVersionExpected() const;
+        [[nodiscard]] std::string getFirmwareVersion() const;
+        [[nodiscard]] uint32_t getFirmwareVersionNumber() const noexcept;
+        [[nodiscard]] uint32_t getApiVersion() const;
+        [[nodiscard]] uint8_t getDeviceKinds() const noexcept;
 
         // High-performance mouse button control (fire-and-forget)
         [[nodiscard]] bool mouseDown(MouseButton button);

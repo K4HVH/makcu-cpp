@@ -50,6 +50,12 @@ typedef enum {
     MAKCU_STATUS_CONNECTION_ERROR = 3
 } makcu_connection_status_t;
 
+typedef enum {
+    MAKCU_API_AUTO = 0,
+    MAKCU_API_LEGACY_ASCII = 1,
+    MAKCU_API_MAK_API = 2
+} makcu_api_mode_t;
+
 // Simple structs (C-compatible)
 typedef struct {
     char port[256];
@@ -95,13 +101,19 @@ MAKCU_C_API makcu_error_t makcu_find_first_device(char* port, size_t port_size);
 
 // Connection management
 MAKCU_C_API makcu_error_t makcu_connect(makcu_device_t* device, const char* port);
+MAKCU_C_API makcu_error_t makcu_connect_with_api(makcu_device_t* device, const char* port, makcu_api_mode_t api_mode);
 MAKCU_C_API void makcu_disconnect(makcu_device_t* device);
 MAKCU_C_API bool makcu_is_connected(makcu_device_t* device);
 MAKCU_C_API makcu_connection_status_t makcu_get_status(makcu_device_t* device);
+MAKCU_C_API makcu_error_t makcu_get_api_mode(makcu_device_t* device, makcu_api_mode_t* api_mode);
 
 // Device information
 MAKCU_C_API makcu_error_t makcu_get_device_info(makcu_device_t* device, makcu_device_info_t* info);
 MAKCU_C_API makcu_error_t makcu_get_version(makcu_device_t* device, char* version, size_t version_size);
+MAKCU_C_API makcu_error_t makcu_get_firmware_version(makcu_device_t* device, char* version, size_t version_size);
+MAKCU_C_API makcu_error_t makcu_get_firmware_version_number(makcu_device_t* device, uint32_t* version);
+MAKCU_C_API makcu_error_t makcu_get_api_version(makcu_device_t* device, uint32_t* api_version);
+MAKCU_C_API makcu_error_t makcu_get_device_kinds(makcu_device_t* device, uint8_t* kinds);
 
 // Mouse button control
 MAKCU_C_API makcu_error_t makcu_mouse_down(makcu_device_t* device, makcu_mouse_button_t button);
