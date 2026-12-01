@@ -374,6 +374,10 @@ void SerialPort::setMakApiFrameCallback(MakApiFrameCallback callback) {
 	m_makApiFrameCallback = std::move(callback);
 }
 
+void SerialPort::setButtonMaskBaseline(uint8_t mask) noexcept {
+	m_lastButtonMask.store(mask, std::memory_order_release);
+}
+
 bool SerialPort::sendCommand(const std::string& command) {
 	// Check port status with atomic load to prevent race conditions
 	if (!m_isOpen.load(std::memory_order_acquire)) {

@@ -295,10 +295,10 @@ namespace makcu {
                 return false;
             }
 
-            // V4 MAK_API baud frame: the declared length covers the four-byte payload.
+            // Legacy A5 frame counts the command byte in its declared length.
             const std::array<uint8_t, 9> baudChangeCommand = {
                 0xDE, 0xAD,
-                0x04, 0x00,
+                0x05, 0x00,
                 0xA5,
                 static_cast<uint8_t>(baudRate & 0xFF),
                 static_cast<uint8_t>((baudRate >> 8) & 0xFF),
@@ -339,41 +339,12 @@ namespace makcu {
             return lastError;
         }
 
-        bool sendSetCommand(uint8_t opcode, std::span<const uint8_t> payload, const std::string& ascii) {
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
-                auto result = serialPort->sendMakApiCommand(opcode, payload, false);
-                try { return result.get() == "ok"; } catch (...) { return false; }
-            }
-            return serialPort->sendCommand(ascii);
-        }
-
         bool sendButtonCommand(MouseButton button, bool press) {
             if (!connected.load(std::memory_order_acquire)) {
                 return false;
             }
-            const auto idx = std::to_underlying(button);
-            if (idx >= CommandCache::BUTTON_COUNT) {
-                return false;
-            }
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
-                const std::array<uint8_t, 1> payload{static_cast<uint8_t>(press ? 1 : 0)};
-                auto start = std::chrono::high_resolution_clock::now();
-                const bool ok = sendSetCommand(static_cast<uint8_t>(0x11 + idx), payload, {});
-                auto end = std::chrono::high_resolution_clock::now();
-                const auto* cmd = press ? commandCache.getPressCommand(button) : commandCache.getReleaseCommand(button);
-                if (cmd) {
-                    PerformanceProfiler::logCommandTiming(*cmd,
-                        std::chrono::duration_cast<std::chrono::microseconds>(end - start));
-                }
-                return ok;
-            }
             const auto* cmd = press ? commandCache.getPressCommand(button) : commandCache.getReleaseCommand(button);
             return cmd ? executeCommand(*cmd) : false;
-        }
-
-        bool supportsLegacyPathArgs() const noexcept {
-            const uint32_t fw = firmwareVersion.load(std::memory_order_acquire);
-            return !(fw > 0 && fw < 4039 && fw != 4030 && fw != 4031 && fw != 4033);
         }
 
         bool sendLockCommand(LockTarget target, bool lock) {
@@ -383,38 +354,25 @@ namespace makcu {
             const auto idx = std::to_underlying(target);
             const uint32_t fw = firmwareVersion.load(std::memory_order_acquire);
             const bool useMaskFallback = (fw > 0 && fw < 4026);
-            const bool isMakApi = protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API;
 
-            bool result = false;
-            if (useMaskFallback) {
-                if (target == LockTarget::X || target == LockTarget::Y) {
-                    const bool xLocked = (target == LockTarget::X) ? lock : getLockStateFromCache(LockTarget::X);
-                    const bool yLocked = (target == LockTarget::Y) ? lock : getLockStateFromCache(LockTarget::Y);
-                    const uint8_t x = xLocked ? 1 : 0;
-                    const uint8_t y = yLocked ? 1 : 0;
-                    const std::array<uint8_t, 4> payload{x, x, y, y};
-                    const std::string cmd = "km.move_mask(" + std::to_string(x) + "," + std::to_string(x) + "," +
-                        std::to_string(y) + "," + std::to_string(y) + ")";
-                    result = isMakApi ? sendSetCommand(0x16, payload, cmd) : executeCommand(cmd);
-                } else {
-                    constexpr std::array<uint8_t, 5> maskOpcodes{0x1A, 0x1B, 0x1C, 0x1D, 0x1E};
-                    constexpr std::array<const char*, 5> maskNames{
-                        "km.left_mask(", "km.right_mask(", "km.middle_mask(", "km.side1_mask(", "km.side2_mask("};
-                    const size_t btnIdx = idx - 2;
-                    const uint8_t state = lock ? 1 : 0;
-                    const std::array<uint8_t, 1> payload{state};
-                    const std::string cmd = std::string(maskNames[btnIdx]) + std::to_string(state) + ")";
-                    result = isMakApi ? sendSetCommand(maskOpcodes[btnIdx], payload, cmd) : executeCommand(cmd);
-                }
-            } else if (isMakApi) {
-                constexpr std::array<uint8_t, CommandCache::LOCK_TARGET_COUNT> lockTargetIds{5, 8, 0, 1, 2, 3, 4};
-                const std::array<uint8_t, 2> payload{lockTargetIds[idx], static_cast<uint8_t>(lock ? 1 : 0)};
-                result = sendSetCommand(0x60, payload, {});
+            std::string command;
+            if (useMaskFallback && (target == LockTarget::X || target == LockTarget::Y)) {
+                const bool xLocked = (target == LockTarget::X) ? lock : getLockStateFromCache(LockTarget::X);
+                const bool yLocked = (target == LockTarget::Y) ? lock : getLockStateFromCache(LockTarget::Y);
+                const uint8_t x = xLocked ? 1 : 0;
+                const uint8_t y = yLocked ? 1 : 0;
+                command = "km.move_mask(" + std::to_string(x) + "," + std::to_string(x) + "," +
+                    std::to_string(y) + "," + std::to_string(y) + ")";
+            } else if (useMaskFallback) {
+                constexpr std::array<const char*, 5> maskNames{
+                    "km.left_mask(", "km.right_mask(", "km.middle_mask(", "km.side1_mask(", "km.side2_mask("};
+                const size_t btnIdx = idx - 2;
+                command = std::string(maskNames[btnIdx]) + (lock ? "1)" : "0)");
             } else {
-                const std::string& command = lock ? commandCache.lock_commands[idx] : commandCache.unlock_commands[idx];
-                result = executeCommand(command);
+                command = lock ? commandCache.lock_commands[idx] : commandCache.unlock_commands[idx];
             }
 
+            const bool result = executeCommand(command);
             if (result) {
                 updateLockStateCache(target, lock);
             }
@@ -427,13 +385,50 @@ namespace makcu {
                 return false;
             }
 
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!enableInputStream(true)) return false;
             if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
-                constexpr std::array<uint8_t, 2> streamConfig{1, 1};
-                auto future = serialPort->sendMakApiCommand(0x52, streamConfig, false);
-                try { return future.get() == "ok"; } catch (...) { return false; }
+                refreshDeviceCaches();
+                currentButtonMask.store(0, std::memory_order_release);
+                serialPort->setButtonMaskBaseline(0);
+                return true;
             }
+            currentButtonMask.store(0, std::memory_order_release);
+            serialPort->setButtonMaskBaseline(0);
+            return true;
+        }
 
-            return serialPort->sendCommand("km.buttons(1)");
+        bool enableInputStream(bool enable) {
+            if (protocol.load(std::memory_order_acquire) != FirmwareProtocol::MAK_API) {
+                return serialPort->sendCommand(enable ? "km.buttons(1)" : "km.buttons(0)");
+            }
+            const uint8_t payload[] = {1, static_cast<uint8_t>(enable ? 1 : 0)};
+            auto future = serialPort->sendMakApiCommand(0x52, payload, false);
+            try {
+                future.wait();
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
+
+        bool initializeLegacyButtonStream() {
+            uint8_t mask = 0;
+            constexpr std::array<const char*, 5> queryCommands{
+                "km.left()", "km.right()", "km.middle()", "km.side1()", "km.side2()"};
+            for (size_t bit = 0; bit < queryCommands.size(); ++bit) {
+                try {
+                    auto future = serialPort->sendTrackedCommand(queryCommands[bit], true, std::chrono::milliseconds(100));
+                    if (future.wait_for(std::chrono::milliseconds(125)) != std::future_status::ready) continue;
+                    const std::string reply = future.get();
+                    if (reply == "1" || reply == "2" || reply == "3") {
+                        mask |= static_cast<uint8_t>(1u << bit);
+                    }
+                } catch (...) {}
+            }
+            currentButtonMask.store(mask, std::memory_order_release);
+            serialPort->setButtonMaskBaseline(mask);
+            return false; // Reserved for future physical-state prefill; event stream owns mask.
         }
 
         void refreshDeviceCaches() {
@@ -441,21 +436,12 @@ namespace makcu {
                 const uint32_t fw = firmwareVersion.load(std::memory_order_acquire);
                 if (fw >= 4036) {
                     try {
-                        auto btnFuture = serialPort->sendMakApiCommand(0x55, {}, true, std::chrono::milliseconds(100));
-                        if (btnFuture.wait_for(std::chrono::milliseconds(120)) == std::future_status::ready) {
-                            const std::string btnPayload = btnFuture.get();
-                            if (btnPayload.size() == 1) {
-                                currentButtonMask.store(static_cast<uint8_t>(btnPayload[0]), std::memory_order_release);
-                            }
-                        }
-                    } catch (...) {}
-
-                    try {
                         auto snapFuture = serialPort->sendMakApiCommand(0x56, {}, true, std::chrono::milliseconds(100));
                         if (snapFuture.wait_for(std::chrono::milliseconds(120)) == std::future_status::ready) {
                             const std::string snap = snapFuture.get();
-                            if (snap.size() >= 3) {
-                                currentButtonMask.store(static_cast<uint8_t>(snap[0]), std::memory_order_release);
+                            if (snap.size() == 40) {
+                                // INJECT_SNAPSHOT is injected state; the event stream owns press/release deltas.
+                                // Use only lock bits here, not the injected bitmask.
                                 const uint16_t locks = static_cast<uint16_t>(static_cast<uint8_t>(snap[1])) |
                                     (static_cast<uint16_t>(static_cast<uint8_t>(snap[2])) << 8);
                                 updateLockStateCache(LockTarget::LEFT, (locks & (1u << 0)) != 0);
@@ -624,17 +610,7 @@ namespace makcu {
             }
 
             auto start = std::chrono::high_resolution_clock::now();
-            bool result = false;
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
-                const auto translated = detail::translateMakApiCommand(command);
-                if (!translated || translated->empty()) return false;
-                const auto& bytes = *translated;
-                auto response = serialPort->sendMakApiCommand(bytes[0],
-                    std::span<const uint8_t>(bytes.data() + 1, bytes.size() - 1), false);
-                try { result = response.get() == "ok"; } catch (...) { result = false; }
-            } else {
-                result = serialPort->sendCommand(command);
-            }
+            const bool result = serialPort->sendCommand(command);
 
             // Performance profiling
             auto end = std::chrono::high_resolution_clock::now();
@@ -657,17 +633,6 @@ namespace makcu {
                 #endif
                 return false;
             }
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
-                const auto encode = [](int32_t value) {
-                    const auto encoded = static_cast<uint16_t>(static_cast<int16_t>(value));
-                    return std::array<uint8_t, 2>{static_cast<uint8_t>(encoded & 0xFF), static_cast<uint8_t>(encoded >> 8)};
-                };
-                const auto xBytes = encode(x);
-                const auto yBytes = encode(y);
-                const std::array<uint8_t, 4> payload{xBytes[0], xBytes[1], yBytes[0], yBytes[1]};
-                return sendSetCommand(0x18, payload, "km.move(" + std::to_string(x) + "," + std::to_string(y) + ")");
-            }
-
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             moveCommandBuffer.clear();
 
@@ -690,9 +655,6 @@ namespace makcu {
             constexpr int32_t MIN_COORD = -32768;
             constexpr int32_t MAX_COORD = 32767;
             if (x < MIN_COORD || x > MAX_COORD || y < MIN_COORD || y > MAX_COORD || segments > 1000) return false;
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API || !supportsLegacyPathArgs()) {
-                return executeMoveCommand(x, y);
-            }
 
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             smoothCommandBuffer.clear();
@@ -715,9 +677,6 @@ namespace makcu {
             if (x < MIN_COORD || x > MAX_COORD || y < MIN_COORD || y > MAX_COORD ||
                 ctrl_x < MIN_COORD || ctrl_x > MAX_COORD || ctrl_y < MIN_COORD || ctrl_y > MAX_COORD || segments > 1000) {
                 return false;
-            }
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API || !supportsLegacyPathArgs()) {
-                return executeMoveCommand(x, y);
             }
 
             std::lock_guard<std::mutex> lock(commandBufferMutex);
@@ -744,12 +703,6 @@ namespace makcu {
             if (delta < -32768 || delta > 32767) {
                 return false;
             }
-            if (protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
-                const uint16_t encoded = static_cast<uint16_t>(static_cast<int16_t>(delta));
-                const std::array<uint8_t, 2> payload{static_cast<uint8_t>(encoded & 0xFF), static_cast<uint8_t>(encoded >> 8)};
-                return sendSetCommand(0x19, payload, "km.wheel(" + std::to_string(delta) + ")");
-            }
-
             std::lock_guard<std::mutex> lock(commandBufferMutex);
             wheelCommandBuffer.clear();
 

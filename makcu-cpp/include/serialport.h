@@ -89,6 +89,7 @@ namespace makcu {
         [[nodiscard]] bool sendCommand(const std::string& command);
         using MakApiFrameCallback = std::function<void(uint8_t, const std::vector<uint8_t>&)>;
         void setMakApiFrameCallback(MakApiFrameCallback callback);
+        void setButtonMaskBaseline(uint8_t mask) noexcept;
 
         // Legacy methods for compatibility
         [[nodiscard]] bool write(std::span<const uint8_t> data);

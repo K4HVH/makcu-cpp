@@ -70,6 +70,12 @@ int main() {
     const auto btnDisable = translateMakApiCommand("km.buttons(0)");
     assert(btnDisable && (*btnDisable == std::vector<uint8_t>{0x52, 1, 0}));
 
+    const auto legacyButtonMask = static_cast<uint8_t>(
+        (1u << static_cast<uint8_t>(makcu::MouseButton::LEFT)) |
+        (1u << static_cast<uint8_t>(makcu::MouseButton::MIDDLE)));
+    assert(legacyButtonMask == 0x05);
+    assert((legacyButtonMask & 0x18) == 0); // Left + middle must not report side buttons.
+
     const auto side1 = translateMakApiCommand("km.side1(1)");
     assert(side1 && (*side1 == std::vector<uint8_t>{0x14, 1}));
     const auto legacyMs2 = translateMakApiCommand("km.ms2(0)");
@@ -81,6 +87,17 @@ int main() {
     const auto moveCmd = translateMakApiCommand("km.move(-10,20,5,1,2)");
     assert(moveCmd && (*moveCmd == std::vector<uint8_t>{0x18, 0xF6, 0xFF, 0x14, 0x00}));
     assert(!translateMakApiCommand("km.move(40000,0)").has_value());
+
+    const auto modernMove = translateMakApiCommand("km.move(25,25)");
+    assert(modernMove && (*modernMove == std::vector<uint8_t>{0x18, 25, 0, 25, 0}));
+    const auto button1 = translateMakApiCommand("km.left(1)");
+    const auto button2 = translateMakApiCommand("km.right(1)");
+    const auto side1 = translateMakApiCommand("km.ms1(1)");
+    const auto side2 = translateMakApiCommand("km.ms2(1)");
+    assert(button1 && (*button1 == std::vector<uint8_t>{0x11, 1}));
+    assert(button2 && (*button2 == std::vector<uint8_t>{0x12, 1}));
+    assert(side1 && (*side1 == std::vector<uint8_t>{0x14, 1}));
+    assert(side2 && (*side2 == std::vector<uint8_t>{0x15, 1}));
 
     const auto wheelCmd = translateMakApiCommand("km.wheel(-1)");
     assert(wheelCmd && (*wheelCmd == std::vector<uint8_t>{0x19, 0xFF, 0xFF}));
