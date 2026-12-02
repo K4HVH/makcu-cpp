@@ -136,6 +136,7 @@ namespace makcu {
         // Callback types
         using MouseButtonCallback = std::function<void(MouseButton, bool)>;
         using ConnectionCallback = std::function<void(bool)>;
+        using MouseWheelCallback = std::function<void(int32_t delta)>;
 
         // Constructor and destructor
         Device();
@@ -249,6 +250,12 @@ namespace makcu {
         // Callbacks
         void setMouseButtonCallback(MouseButtonCallback callback);
         void setConnectionCallback(ConnectionCallback callback);
+        void setMouseWheelCallback(MouseWheelCallback callback);
+
+        // Physical wheel events. Only the legacy text stream reports them
+        // (V4.087+ test builds; absent in V4.088-V4.092), so this returns false
+        // when the connected firmware or the MAK_API protocol cannot stream them.
+        [[nodiscard]] bool enableWheelReporting(bool enable = true);
 
         // High-level automation
         [[nodiscard]] bool clickSequence(const std::vector<MouseButton>& buttons,
@@ -294,9 +301,6 @@ namespace makcu {
         [[nodiscard]] bool sendRawCommand(const std::string& command) const;
         [[deprecated("Use typed Device methods and callbacks instead of raw response polling.")]]
         [[nodiscard]] std::string receiveRawResponse() const;
-
-        // Error handling
-        std::string getLastError();
 
         // Error handling
         std::string getLastError();

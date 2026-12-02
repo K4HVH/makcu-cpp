@@ -211,6 +211,7 @@ namespace makcu {
         // Callbacks
         Device::MouseButtonCallback mouseButtonCallback;
         Device::ConnectionCallback connectionCallback;
+        Device::MouseWheelCallback mouseWheelCallback;
         mutable std::mutex callbackMutex;
 
         // Pre-allocated string buffers for different command types
@@ -272,13 +273,21 @@ namespace makcu {
                 handleButtonEvent(button, pressed);
                 });
             serialPort->setMakApiFrameCallback([this](uint8_t opcode, const std::vector<uint8_t>& payload) {
-                if (opcode == 0x53 && payload.size() == 3 && payload[0] == 1) {
+                if (opcode != 0x53 || payload.empty() || payload[0] != 1) {
+                    return;
+                }
+                if (payload.size() == 3) {
                     if (payload[1] < 5) {
                         handleButtonEvent(payload[1], payload[2] != 0);
                     } else if (payload[1] == 0xFF && payload[2] == 0xFF) {
                         currentButtonMask.store(0, std::memory_order_release);
                         buttonMonitoringEnabled.store(false, std::memory_order_release);
                     }
+                } else if (payload.size() == 4 && payload[1] == 0x20) {
+                    // V4.087+ wheel extension: id 0x20, signed i16 delta LE.
+                    const auto delta = static_cast<int16_t>(
+                        static_cast<uint16_t>(payload[2]) | (static_cast<uint16_t>(payload[3]) << 8));
+                    handleWheelEvent(delta);
                 }
             });
         }
@@ -498,6 +507,25 @@ namespace makcu {
                 } catch (...) {
                     break;
                 }
+            }
+        }
+
+        void handleWheelEvent(int32_t delta) {
+            Device::MouseWheelCallback callbackCopy;
+            {
+                std::lock_guard<std::mutex> lock(callbackMutex);
+                callbackCopy = mouseWheelCallback;
+            }
+
+            if (!callbackCopy) {
+                return;
+            }
+
+            try {
+                callbackCopy(delta);
+            }
+            catch (...) {
+                // Ignore callback exceptions.
             }
         }
 
@@ -1610,6 +1638,23 @@ namespace makcu {
     void Device::setConnectionCallback(ConnectionCallback callback) {
         std::lock_guard<std::mutex> lock(m_impl->callbackMutex);
         m_impl->connectionCallback = std::move(callback);
+    }
+
+    void Device::setMouseWheelCallback(MouseWheelCallback callback) {
+        std::lock_guard<std::mutex> lock(m_impl->callbackMutex);
+        m_impl->mouseWheelCallback = std::move(callback);
+    }
+
+    bool Device::enableWheelReporting(bool enable) {
+        if (!m_impl->connected.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (m_impl->protocol.load(std::memory_order_acquire) == FirmwareProtocol::MAK_API) {
+            // INPUT_STREAM mouse events carry digital buttons only; wheel events
+            // exist only in the legacy text stream extension.
+            return false;
+        }
+        return m_impl->executeCommand(enable ? "km.stream(mouse,1,1)" : "km.stream(mouse,1,0)");
     }
 
     // High-level automation methods
