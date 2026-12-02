@@ -41,6 +41,7 @@ set(LIBRARY_SOURCES
     makcu-cpp/src/makcu.cpp
     makcu-cpp/src/serialport.cpp
     makcu-cpp/src/makcu_c.cpp
+    makcu-cpp/src/makcu_protocol.h
 )
 
 # Public headers (for distribution)
@@ -140,6 +141,18 @@ foreach(target ${LIBRARY_TARGETS})
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
 endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(makcu_protocol_test tests/makcu_protocol_test.cpp)
+    if(TARGET ${PROJECT_NAME}_static)
+        target_link_libraries(makcu_protocol_test PRIVATE ${PROJECT_NAME}_static)
+    else()
+        target_link_libraries(makcu_protocol_test PRIVATE ${PROJECT_NAME})
+    endif()
+    target_compile_features(makcu_protocol_test PRIVATE cxx_std_23)
+    add_test(NAME makcu_protocol_test COMMAND makcu_protocol_test)
+endif()
 
 # Install targets
 install(TARGETS ${LIBRARY_TARGETS}

@@ -26,7 +26,8 @@ target_link_libraries(your_existing_target PRIVATE makcu::makcu-cpp)
 #include <makcu.h>
 
 makcu::Device device;
-device.connect();
+device.connect(); // Auto-detect by default
+// Or force: device.connect("COM3", true, makcu::ApiMode::MAK_API);
 device.mouseMove(100, 0);
 ```
 
@@ -36,7 +37,8 @@ device.mouseMove(100, 0);
 #include <makcu_c.h>
 
 makcu_device_t* device = makcu_device_create();
-makcu_connect(device, "");
+makcu_connect(device, ""); // Auto-detect by default
+// Or force: makcu_connect_with_api(device, "", MAKCU_API_MAK_API);
 makcu_mouse_move(device, 100, 0);
 makcu_device_destroy(device);
 ```

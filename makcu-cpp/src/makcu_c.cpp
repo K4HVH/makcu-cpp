@@ -215,13 +215,22 @@ makcu_error_t makcu_find_first_device(char* port, size_t port_size) {
 
 // Connection management
 makcu_error_t makcu_connect(makcu_device_t* device, const char* port) {
+    return makcu_connect_with_api(device, port, MAKCU_API_AUTO);
+}
+
+makcu_error_t makcu_connect_with_api(makcu_device_t* device, const char* port, makcu_api_mode_t api_mode) {
     if (!device) {
         return MAKCU_ERROR_INVALID_DEVICE;
     }
     
+    if (static_cast<int>(api_mode) < MAKCU_API_AUTO || static_cast<int>(api_mode) > MAKCU_API_MAK_API) {
+        return MAKCU_ERROR_INVALID_PARAMETER;
+    }
+
     try {
         std::string port_str = port ? port : "";
-        bool success = device->cpp_device->connect(port_str);
+        const auto mode = static_cast<makcu::ApiMode>(api_mode);
+        bool success = device->cpp_device->connect(port_str, true, mode);
         return success ? MAKCU_SUCCESS : MAKCU_ERROR_CONNECTION_FAILED;
     } catch (...) {
         return handle_exception();
@@ -254,11 +263,35 @@ makcu_connection_status_t makcu_get_status(makcu_device_t* device) {
     if (!device) {
         return MAKCU_STATUS_DISCONNECTED;
     }
-    
+
     try {
         return convert_connection_status(device->cpp_device->getStatus());
     } catch (...) {
         return MAKCU_STATUS_CONNECTION_ERROR;
+    }
+}
+
+makcu_error_t makcu_get_api_mode(makcu_device_t* device, makcu_api_mode_t* api_mode) {
+    if (!device || !api_mode) {
+        return MAKCU_ERROR_INVALID_PARAMETER;
+    }
+
+    try {
+        switch (device->cpp_device->getApiMode()) {
+            case makcu::ApiMode::LEGACY_ASCII:
+                *api_mode = MAKCU_API_LEGACY_ASCII;
+                break;
+            case makcu::ApiMode::MAK_API:
+                *api_mode = MAKCU_API_MAK_API;
+                break;
+            case makcu::ApiMode::AUTO:
+            default:
+                *api_mode = MAKCU_API_AUTO;
+                break;
+        }
+        return MAKCU_SUCCESS;
+    } catch (...) {
+        return handle_exception();
     }
 }
 
@@ -294,6 +327,64 @@ makcu_error_t makcu_get_version(makcu_device_t* device, char* version, size_t ve
                 : MAKCU_ERROR_CONNECTION_FAILED;
         }
         safe_copy_string(version, version_size, cpp_version);
+        return MAKCU_SUCCESS;
+    } catch (...) {
+        return handle_exception();
+    }
+}
+
+makcu_error_t makcu_get_firmware_version(makcu_device_t* device, char* version, size_t version_size) {
+    if (!device || !version || version_size == 0) {
+        return MAKCU_ERROR_INVALID_PARAMETER;
+    }
+
+    try {
+        auto cpp_version = device->cpp_device->getFirmwareVersion();
+        if (cpp_version.empty()) {
+            return device->cpp_device->isConnected()
+                ? MAKCU_ERROR_COMMAND_FAILED
+                : MAKCU_ERROR_CONNECTION_FAILED;
+        }
+        safe_copy_string(version, version_size, cpp_version);
+        return MAKCU_SUCCESS;
+    } catch (...) {
+        return handle_exception();
+    }
+}
+
+makcu_error_t makcu_get_firmware_version_number(makcu_device_t* device, uint32_t* version) {
+    if (!device || !version) {
+        return MAKCU_ERROR_INVALID_PARAMETER;
+    }
+
+    try {
+        *version = device->cpp_device->getFirmwareVersionNumber();
+        return MAKCU_SUCCESS;
+    } catch (...) {
+        return handle_exception();
+    }
+}
+
+makcu_error_t makcu_get_api_version(makcu_device_t* device, uint32_t* api_version) {
+    if (!device || !api_version) {
+        return MAKCU_ERROR_INVALID_PARAMETER;
+    }
+
+    try {
+        *api_version = device->cpp_device->getApiVersion();
+        return MAKCU_SUCCESS;
+    } catch (...) {
+        return handle_exception();
+    }
+}
+
+makcu_error_t makcu_get_device_kinds(makcu_device_t* device, uint8_t* kinds) {
+    if (!device || !kinds) {
+        return MAKCU_ERROR_INVALID_PARAMETER;
+    }
+
+    try {
+        *kinds = device->cpp_device->getDeviceKinds();
         return MAKCU_SUCCESS;
     } catch (...) {
         return handle_exception();

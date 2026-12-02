@@ -108,7 +108,7 @@ int main() {
     
     // Attempt connection (this will likely fail without hardware)
     printf("Attempting to connect to device...\n");
-    error = makcu_connect(device, ""); // Empty string to auto-detect
+    error = makcu_connect_with_api(device, "", MAKCU_API_AUTO); // Empty port and AUTO protocol detection
     if (error == MAKCU_SUCCESS) {
         printf("Connected successfully!\n");
         

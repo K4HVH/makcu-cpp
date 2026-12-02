@@ -54,9 +54,11 @@ namespace makcu {
         std::chrono::milliseconds timeout;
         int command_id;
         bool expect_response;
+        uint8_t expected_opcode;
 
-        PendingCommand(int id, const std::string& cmd, bool expect_resp, std::chrono::milliseconds to)
-            : command(cmd), expect_response(expect_resp), timeout(to), command_id(id) {
+        PendingCommand(int id, const std::string& cmd, bool expect_resp, std::chrono::milliseconds to,
+                       uint8_t expected_op = 0)
+            : command(cmd), expect_response(expect_resp), timeout(to), command_id(id), expected_opcode(expected_op) {
             timestamp = std::chrono::steady_clock::now();
         }
     };
@@ -79,9 +81,15 @@ namespace makcu {
         [[nodiscard]] std::future<std::string> sendTrackedCommand(const std::string& command,
             bool expectResponse = false,
             std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
+        [[nodiscard]] std::future<std::string> sendMakApiCommand(uint8_t command,
+            std::span<const uint8_t> payload, bool expectResponse = true,
+            std::chrono::milliseconds timeout = std::chrono::milliseconds(100));
 
         // Fast fire-and-forget commands
         [[nodiscard]] bool sendCommand(const std::string& command);
+        using MakApiFrameCallback = std::function<void(uint8_t, const std::vector<uint8_t>&)>;
+        void setMakApiFrameCallback(MakApiFrameCallback callback);
+        void setButtonMaskBaseline(uint8_t mask) noexcept;
 
         // Legacy methods for compatibility
         [[nodiscard]] bool write(std::span<const uint8_t> data);
@@ -142,6 +150,8 @@ namespace makcu {
         ButtonCallback m_buttonCallback;
         mutable std::mutex m_buttonCallbackMutex;
         std::atomic<uint8_t> m_lastButtonMask{ 0 };
+        MakApiFrameCallback m_makApiFrameCallback;
+        mutable std::mutex m_makApiFrameCallbackMutex;
 
         // Optimized parsing buffers
         static constexpr size_t BUFFER_SIZE = 4096;
@@ -153,6 +163,7 @@ namespace makcu {
         void processIncomingData();
         void handleButtonData(uint8_t data);
         void processResponse(const std::string& response);
+        void processMakApiFrame(uint8_t command, const std::vector<uint8_t>& payload);
         void cleanupTimedOutCommands();
         int generateCommandId();
 

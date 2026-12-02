@@ -1,4 +1,5 @@
 #include "../include/serialport.h"
+#include "makcu_protocol.h"
 #include <iostream>
 #include <sstream>
 #include <algorithm>
@@ -240,6 +241,12 @@ std::future<std::string> SerialPort::sendTrackedCommand(const std::string& comma
 		return promise.get_future();
 	}
 
+	if (!expectResponse) {
+		std::promise<std::string> promise;
+		promise.set_value(sendCommand(command) ? "ok" : "");
+		return promise.get_future();
+	}
+
 	int cmdId = -1;
 	std::future<std::string> future;
 
@@ -260,10 +267,8 @@ std::future<std::string> SerialPort::sendTrackedCommand(const std::string& comma
 		m_pendingCommandOrder.push_back(cmdId);
 	}
 
-	// Send command with ID tracking (shared logic)
-	std::string trackedCommand = expectResponse ?
-	                             command + "#" + std::to_string(cmdId) + "\r\n" :
-	                             command + "\r\n";
+	// MAKCU ASCII firmware correlates replies by order, not host-side command IDs.
+	std::string trackedCommand = command + "\r\n";
 
 	// Unified write operation
 	ssize_t bytesWritten = platformWrite(trackedCommand.c_str(), trackedCommand.length());
@@ -301,6 +306,78 @@ std::future<std::string> SerialPort::sendTrackedCommand(const std::string& comma
 	return future;
 }
 
+std::future<std::string> SerialPort::sendMakApiCommand(uint8_t opcode,
+        std::span<const uint8_t> payload, bool expectResponse,
+        std::chrono::milliseconds timeout) {
+	std::promise<std::string> failedPromise;
+	if (!m_isOpen.load(std::memory_order_acquire)) {
+		failedPromise.set_exception(std::make_exception_ptr(std::runtime_error("Port not open")));
+		return failedPromise.get_future();
+	}
+
+	std::future<std::string> future;
+	int commandId = -1;
+	if (expectResponse) {
+		std::lock_guard<std::mutex> lock(m_commandMutex);
+		commandId = generateCommandId();
+		if (commandId <= 0) {
+			failedPromise.set_exception(std::make_exception_ptr(std::runtime_error("No command IDs available")));
+			return failedPromise.get_future();
+		}
+		auto pending = std::make_unique<PendingCommand>(commandId, std::string{}, true, timeout, opcode);
+		future = pending->promise.get_future();
+		m_pendingCommands.emplace(commandId, std::move(pending));
+		m_pendingCommandOrder.push_back(commandId);
+	}
+	std::promise<std::string> fireAndForgetPromise;
+	if (!expectResponse) {
+		future = fireAndForgetPromise.get_future();
+	}
+
+	const auto frame = detail::encodeMakApiFrame(opcode, payload);
+	if (frame.empty()) {
+		if (expectResponse) {
+			std::lock_guard<std::mutex> lock(m_commandMutex);
+			auto it = m_pendingCommands.find(commandId);
+			if (it != m_pendingCommands.end()) {
+				try { it->second->promise.set_exception(std::make_exception_ptr(std::runtime_error("MAK_API payload too large"))); } catch (...) {}
+				m_pendingCommands.erase(it);
+				m_pendingCommandOrder.erase(std::remove(m_pendingCommandOrder.begin(), m_pendingCommandOrder.end(), commandId), m_pendingCommandOrder.end());
+			}
+		} else {
+			fireAndForgetPromise.set_value("");
+		}
+		return future;
+	}
+	const ssize_t bytesWritten = platformWrite(frame.data(), frame.size());
+	const bool flushed = bytesWritten == static_cast<ssize_t>(frame.size()) && platformFlush();
+	if (!expectResponse) {
+		fireAndForgetPromise.set_value(flushed ? "ok" : "");
+	}
+	if (!flushed) {
+		if (expectResponse) {
+			std::lock_guard<std::mutex> lock(m_commandMutex);
+			auto it = m_pendingCommands.find(commandId);
+			if (it != m_pendingCommands.end()) {
+				try { it->second->promise.set_exception(std::make_exception_ptr(std::runtime_error("MAK_API write failed"))); } catch (...) {}
+				m_pendingCommands.erase(it);
+				m_pendingCommandOrder.erase(std::remove(m_pendingCommandOrder.begin(), m_pendingCommandOrder.end(), commandId), m_pendingCommandOrder.end());
+			}
+		}
+		return future;
+	}
+	return future;
+}
+
+void SerialPort::setMakApiFrameCallback(MakApiFrameCallback callback) {
+	std::lock_guard<std::mutex> lock(m_makApiFrameCallbackMutex);
+	m_makApiFrameCallback = std::move(callback);
+}
+
+void SerialPort::setButtonMaskBaseline(uint8_t mask) noexcept {
+	m_lastButtonMask.store(mask, std::memory_order_release);
+}
+
 bool SerialPort::sendCommand(const std::string& command) {
 	// Check port status with atomic load to prevent race conditions
 	if (!m_isOpen.load(std::memory_order_acquire)) {
@@ -329,6 +406,7 @@ bool SerialPort::sendCommand(const std::string& command) {
 
 void SerialPort::listenerLoop(std::stop_token stopToken) {
 	// Optimized read buffers (shared logic)
+	detail::MakApiFrameDecoder frameDecoder;
 	std::vector<uint8_t> readBuffer(BUFFER_SIZE);
 	std::vector<uint8_t> lineBuffer(LINE_BUFFER_SIZE);
 	size_t linePos = 0;
@@ -361,6 +439,11 @@ void SerialPort::listenerLoop(std::stop_token stopToken) {
 
 		if (linePos < LINE_BUFFER_SIZE - 1) {
 			lineBuffer[linePos++] = byte;
+			// Consume the interactive ">>> " prompt as soon as it completes so
+			// subsequent "km.<mask>" events always start at linePos == 0.
+			if (linePos == 4 && std::memcmp(lineBuffer.data(), ">>> ", 4) == 0) {
+				linePos = 0;
+			}
 			return;
 		}
 
@@ -392,8 +475,13 @@ void SerialPort::listenerLoop(std::stop_token stopToken) {
 
 			// Shared byte processing logic
 			for (ssize_t i = 0; i < bytesRead; ++i) {
-				const uint8_t byte = readBuffer[i];
-				bool consumed = false;
+				for (auto& record : frameDecoder.feed(readBuffer[i])) {
+					if (auto* frame = std::get_if<detail::MakApiFrame>(&record)) {
+						processMakApiFrame(frame->command, frame->payload);
+						continue;
+					}
+					const uint8_t byte = std::get<uint8_t>(record);
+					bool consumed = false;
 
 				auto flushPrefixAsText = [&]() {
 					switch (buttonPrefixState) {
@@ -460,7 +548,16 @@ void SerialPort::listenerLoop(std::stop_token stopToken) {
 					continue;
 				}
 
+				if (linePos == 0 && buttonPrefixState == ButtonPrefixState::NONE &&
+					byte < 32 && byte != '\r' && byte != '\n' && byte != '\t') {
+					// Bare 1-byte button mask emitted by V4.024/V4.026/V4.032/V4.035.
+					handleButtonData(byte);
+					continue;
+				}
+
 				appendTextByte(byte);
+			}
+
 			}
 
 			// Periodic cleanup of timed-out commands (shared logic)
@@ -536,58 +633,101 @@ void SerialPort::handleButtonData(uint8_t data) {
 	}
 }
 
-void SerialPort::processResponse(const std::string& response) {
-	// Remove ">>> " prefix if present using string_view to avoid copies
-	std::string_view content = response;
-	if (content.starts_with(">>> ")) {
-		content = content.substr(4);
+void SerialPort::processMakApiFrame(uint8_t command, const std::vector<uint8_t>& payload) {
+	MakApiFrameCallback callback;
+	{
+		std::lock_guard<std::mutex> lock(m_makApiFrameCallbackMutex);
+		callback = m_makApiFrameCallback;
+	}
+	if (callback) {
+		try { callback(command, payload); } catch (...) {}
 	}
 
-	// Check for command ID correlation.
-	const auto parsedResponse = parseTrackedResponse(content);
-	std::string untrackedContent{content};
-	if (parsedResponse) {
-		auto [cmdId, result] = parsedResponse.value();
-		{
-			std::lock_guard<std::mutex> lock(m_commandMutex);
-			auto it = m_pendingCommands.find(cmdId);
-			if (it != m_pendingCommands.end()) {
-				try {
-					it->second->promise.set_value(result);
+	std::lock_guard<std::mutex> lock(m_commandMutex);
+	for (auto it = m_pendingCommandOrder.begin(); it != m_pendingCommandOrder.end(); ++it) {
+		auto pending = m_pendingCommands.find(*it);
+		if (pending == m_pendingCommands.end() || pending->second->expected_opcode != command) {
+			continue;
+		}
+		try {
+			if (payload.size() == 1 && payload[0] == 0xFF) {
+				pending->second->promise.set_exception(std::make_exception_ptr(std::runtime_error("MAK_API command rejected")));
+			} else {
+				pending->second->promise.set_value(std::string(payload.begin(), payload.end()));
+			}
+		} catch (...) {}
+		m_pendingCommands.erase(pending);
+		m_pendingCommandOrder.erase(it);
+		return;
+	}
+}
+
+void SerialPort::processResponse(const std::string& response) {
+	std::string_view content = detail::stripPromptPrefix(response);
+	if (content.empty()) {
+		return;
+	}
+
+	// Skip command echoes and match only pending ASCII queries (expected_opcode == 0).
+	{
+		std::lock_guard<std::mutex> lock(m_commandMutex);
+		for (const int commandId : m_pendingCommandOrder) {
+			auto pending = m_pendingCommands.find(commandId);
+			if (pending != m_pendingCommands.end() && pending->second->expected_opcode == 0) {
+				if (content == pending->second->command) {
+					return;
 				}
-				catch (...) {
-					// Promise already set
-				}
-				m_pendingCommands.erase(it);
-				auto orderIt = std::find(m_pendingCommandOrder.begin(), m_pendingCommandOrder.end(), cmdId);
-				if (orderIt != m_pendingCommandOrder.end()) {
-					m_pendingCommandOrder.erase(orderIt);
-				}
-				return;
+				break;
 			}
 		}
-
-		// Correlated response ID was not pending anymore (e.g. timeout/race).
-		// Fall back to oldest pending command instead of dropping the payload.
-		untrackedContent = std::move(result);
 	}
 
-	// Handle untracked response (oldest pending command)
+	// Check for explicit command ID correlation only when that ID is pending.
+	const auto parsedResponse = parseTrackedResponse(content);
+	if (parsedResponse) {
+		auto [cmdId, result] = parsedResponse.value();
+		std::lock_guard<std::mutex> lock(m_commandMutex);
+		auto it = m_pendingCommands.find(cmdId);
+		if (it != m_pendingCommands.end() && it->second->expected_opcode == 0) {
+			try {
+				it->second->promise.set_value(result);
+			}
+			catch (...) {
+				// Promise already set
+			}
+			m_pendingCommands.erase(it);
+			auto orderIt = std::find(m_pendingCommandOrder.begin(), m_pendingCommandOrder.end(), cmdId);
+			if (orderIt != m_pendingCommandOrder.end()) {
+				m_pendingCommandOrder.erase(orderIt);
+			}
+			return;
+		}
+	}
+
+	// Handle untracked response (oldest pending ASCII command)
 	std::lock_guard<std::mutex> lock(m_commandMutex);
-	while (!m_pendingCommandOrder.empty()) {
-		int cmdId = m_pendingCommandOrder.front();
-		m_pendingCommandOrder.pop_front();
+	for (auto orderIt = m_pendingCommandOrder.begin(); orderIt != m_pendingCommandOrder.end(); ++orderIt) {
+		int cmdId = *orderIt;
 		auto it = m_pendingCommands.find(cmdId);
 		if (it == m_pendingCommands.end()) {
 			continue;
 		}
+		if (it->second->expected_opcode != 0) {
+			continue;
+		}
 		try {
-			it->second->promise.set_value(untrackedContent);
+			if (content == "ERR") {
+				it->second->promise.set_exception(std::make_exception_ptr(
+				                                      std::runtime_error("Device returned ERR")));
+			} else {
+				it->second->promise.set_value(std::string(content));
+			}
 		}
 		catch (...) {
 			// Promise already set
 		}
 		m_pendingCommands.erase(it);
+		m_pendingCommandOrder.erase(orderIt);
 		break;
 	}
 }
@@ -985,6 +1125,7 @@ bool SerialPort::platformConfigurePort() {
 		return false;
 	}
 
+	PurgeComm(m_handle, PURGE_RXCLEAR | PURGE_TXCLEAR);
 	platformUpdateTimeoutsUnlocked();
 	return true;
 #else
